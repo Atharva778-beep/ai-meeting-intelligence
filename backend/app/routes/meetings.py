@@ -1,7 +1,11 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException
-from pathlib import Path
-from sqlalchemy import func
+
+import os
+import json
 import uuid
+import requests
+
+from pathlib import Path
+from fastapi import APIRouter, UploadFile, File, HTTPException
 
 from app.services.transcription import transcribe_audio
 from app.services.summarization import (
@@ -10,6 +14,7 @@ from app.services.summarization import (
 )
 from app.database import SessionLocal
 from app.models import Meeting, ActionItem
+
 
 router = APIRouter()
 
@@ -33,6 +38,7 @@ def serialize_action_item(item):
     }
 
 
+# Upload and process meeting audio
 @router.post("/upload")
 async def upload_meeting_audio(file: UploadFile = File(...)):
 
@@ -55,28 +61,88 @@ async def upload_meeting_audio(file: UploadFile = File(...)):
     db = SessionLocal()
 
     try:
-        transcription_result = transcribe_audio(str(file_path))
-        transcript = transcription_result["transcription"]
+        local_ai_url = os.getenv("LOCAL_AI_SERVICE_URL")
+        local_ai_key = os.getenv("LOCAL_AI_API_KEY")
 
-        intelligence = generate_meeting_summary(transcript)
+        if local_ai_url:
+
+            if not local_ai_key:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Local AI authentication is not configured"
+                )
+
+            # Send audio to the authenticated local AI service
+            with open(file_path, "rb") as audio_file:
+
+                response = requests.post(
+                    f"{local_ai_url.rstrip('/')}/process-audio",
+                    headers={
+                        "x-local-ai-key": local_ai_key
+                    },
+                    files={
+                        "file": (
+                            file.filename,
+                            audio_file,
+                            file.content_type or "application/octet-stream"
+                        )
+                    },
+                    timeout=600
+                )
+
+            response.raise_for_status()
+
+            ai_response = response.json()
+
+            transcript = ai_response["transcription"]
+
+            intelligence = json.loads(
+                ai_response["ai_result"]
+            )
+
+            language = ai_response.get("language")
+            language_probability = None
+
+        else:
+            # Local development: use existing local AI workflow
+            transcription_result = transcribe_audio(
+                str(file_path)
+            )
+
+            transcript = transcription_result["transcription"]
+
+            intelligence = generate_meeting_summary(
+                transcript
+            )
+
+            language = transcription_result["language"]
+
+            language_probability = transcription_result[
+                "language_probability"
+            ]
+
+        # Format meeting summary
         summary = format_meeting_summary(intelligence)
 
+        # Save meeting in database
         meeting = Meeting(
             original_filename=file.filename,
             saved_filename=unique_filename,
             file_size_bytes=len(content),
             transcription=transcript,
             ai_summary=summary,
-            detected_language=transcription_result["language"],
-            language_probability=transcription_result["language_probability"]
+            detected_language=language,
+            language_probability=language_probability
         )
 
         db.add(meeting)
         db.flush()
 
+        # Save extracted action items
         saved_items = []
 
         for item in intelligence.get("action_items", []):
+
             task = str(item.get("task") or "").strip()
 
             if not task:
@@ -109,6 +175,14 @@ async def upload_meeting_audio(file: UploadFile = File(...)):
             "status": "success"
         }
 
+    except HTTPException:
+        db.rollback()
+
+        if file_path.exists():
+            file_path.unlink()
+
+        raise
+
     except Exception as e:
         db.rollback()
 
@@ -124,6 +198,7 @@ async def upload_meeting_audio(file: UploadFile = File(...)):
         db.close()
 
 
+# Get all meetings
 @router.get("/")
 def get_all_meetings():
 
@@ -156,6 +231,7 @@ def get_all_meetings():
         db.close()
 
 
+# Get action item statistics
 @router.get("/action-items/stats")
 def get_action_item_stats():
 
@@ -178,6 +254,7 @@ def get_action_item_stats():
         db.close()
 
 
+# Search meetings
 @router.get("/search")
 def search_meetings(keyword: str):
 
@@ -208,6 +285,7 @@ def search_meetings(keyword: str):
         db.close()
 
 
+# Get meeting by ID
 @router.get("/{meeting_id}")
 def get_meeting_by_id(meeting_id: int):
 
@@ -241,6 +319,7 @@ def get_meeting_by_id(meeting_id: int):
         db.close()
 
 
+# Update action item status
 @router.patch("/action-items/{action_item_id}")
 def update_action_item(action_item_id: int, payload: dict):
 
@@ -263,6 +342,7 @@ def update_action_item(action_item_id: int, payload: dict):
             )
 
         item.status = status
+
         db.commit()
         db.refresh(item)
 
@@ -272,6 +352,7 @@ def update_action_item(action_item_id: int, payload: dict):
         db.close()
 
 
+# Delete meeting
 @router.delete("/{meeting_id}")
 def delete_meeting(meeting_id: int):
 
@@ -306,7 +387,11 @@ def delete_meeting(meeting_id: int):
 
     except Exception as e:
         db.rollback()
-        raise HTTPException(500, str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
     finally:
         db.close()

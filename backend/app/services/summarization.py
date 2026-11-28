@@ -1,5 +1,9 @@
-import requests
+
+import os
 import json
+import requests
+from openai import OpenAI
+
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
 MODEL_NAME = "llama3.2"
@@ -39,21 +43,47 @@ Transcript:
 {transcript}
 """
 
-    response = requests.post(
-        OLLAMA_URL,
-        json={
-            "model": MODEL_NAME,
-            "prompt": prompt,
-            "stream": False,
-            "format": "json"
-        },
-        timeout=300
-    )
+    groq_api_key = os.getenv("GROQ_API_KEY")
 
-    response.raise_for_status()
+    # Production: use Groq
+    if groq_api_key:
+        client = OpenAI(
+            api_key=groq_api_key,
+            base_url="https://api.groq.com/openai/v1"
+        )
 
-    result = response.json()
-    data = json.loads(result["response"])
+        response = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ],
+            temperature=0.2,
+            response_format={"type": "json_object"}
+        )
+
+        result = response.choices[0].message.content
+        data = json.loads(result)
+
+    # Local development: use Ollama
+    else:
+        response = requests.post(
+            OLLAMA_URL,
+            json={
+                "model": MODEL_NAME,
+                "prompt": prompt,
+                "stream": False,
+                "format": "json"
+            },
+            timeout=300
+        )
+
+        response.raise_for_status()
+
+        result = response.json()
+        data = json.loads(result["response"])
 
     return {
         "meeting_summary": data.get("meeting_summary", ""),

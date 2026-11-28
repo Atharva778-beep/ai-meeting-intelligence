@@ -1,0 +1,9 @@
+
+fastapi
+uvicorn
+python-multipart
+python-dotenv
+sqlalchemy
+psycopg2-binary
+openai
+requests
